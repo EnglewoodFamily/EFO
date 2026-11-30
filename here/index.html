@@ -100,7 +100,7 @@
   }
   .sync-pill .dot{ width:8px; height:8px; border-radius:50%; background:var(--good); flex:none; }
   .sync-pill.is-syncing .dot{ background:var(--ink-3); animation:pulse 1s ease-in-out infinite; }
-  .sync-pill.is-offline{ border-color:var(--warn); color:var(--warn); background:var(--warn-soft); }
+  .sync-pill.is-offline{ border-color:var(--warn); color:var(--ink); background:var(--warn-soft); }
   .sync-pill.is-offline .dot{ background:var(--warn); }
   .sync-pill span:last-child{ white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   @keyframes pulse{ 0%,100%{ opacity:.35 } 50%{ opacity:1 } }
@@ -247,6 +247,10 @@
   .banner-warn{ background:var(--warn-soft); color:var(--ink); } .banner-warn svg{ color:var(--warn); }
   .banner-good{ background:var(--good-soft); color:var(--ink); } .banner-good svg{ color:var(--good); }
   .banner-bad{ background:var(--bad-soft); color:var(--ink); } .banner-bad svg{ color:var(--bad); }
+  .sheet-banner strong{ display:block; font-size:14px; margin-bottom:2px; }
+  .sheet-banner-detail{ display:block; margin-top:6px; font-size:12.5px; color:var(--ink-2); overflow-wrap:anywhere; }
+  .sheet-banner .banner-actions{ display:flex; flex-wrap:wrap; gap:0 18px; margin-top:4px; }
+  .sheet-banner .banner-actions .linkbtn{ padding:9px 2px; display:inline-block; color:var(--ink); text-decoration:underline; text-underline-offset:3px; }
 
   /* ---------- success ---------- */
   .success-card{ text-align:center; padding:34px 18px 26px; display:flex; flex-direction:column; align-items:center; gap:10px; }
@@ -390,6 +394,18 @@
     <main>
       <!-- HOME -->
       <section id="screen-home" class="screen">
+        <div class="banner banner-warn sheet-banner" id="sheet-banner" role="status" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>
+          <div class="grow">
+            <strong>The Google Sheet isn&rsquo;t answering</strong>
+            <span id="sheet-banner-text"></span>
+            <span class="sheet-banner-detail" id="sheet-banner-detail" hidden></span>
+            <div class="banner-actions">
+              <a class="linkbtn" id="sheet-banner-mail" href="#" hidden>Email the office</a>
+              <button class="linkbtn" id="sheet-banner-retry" type="button">Try again now</button>
+            </div>
+          </div>
+        </div>
         <div class="search-wrap">
           <svg class="mag" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
           <input id="search-input" placeholder="Type a student's name…" autocomplete="off" autocorrect="off" autocapitalize="words" spellcheck="false" aria-label="Search students">
@@ -679,7 +695,7 @@
   //  SETTINGS  (the only line you should ever need to change is API_URL)
   // =====================================================================
   var API_URL = "https://script.google.com/macros/s/AKfycbzmRuo7NJq7l7uIF-uoX-EIujiGuEzibUNXUi-iEsoiuqBLr9hdnVK2JBROzRJf-DLq/exec";
-  var APP_VERSION = "2.0";
+  var APP_VERSION = "2.1";
 
   var APPROACH_DAYS = 63;   // 9 weeks: "Approaching" the cutoff
   var REVERIFY_DAYS = 84;   // 12 weeks: "Inactive", and re-check info at next visit
@@ -703,6 +719,9 @@
   ];
   var LOAD_TIMEOUT_MS = 25000;   // the Sheet can take a while to wake up; give it time
   var POST_TIMEOUT_MS = 30000;
+  var FLUSH_TIMEOUT_MS = 60000;  // sending saved changes: the Sheet needs a second or two for each one
+  var FLUSH_BATCH = 10;          // changes per request, few enough to finish well inside that minute
+  var PROBE_TIMEOUT_MS = 8000;   // the "is Google reachable at all?" check after a failed request
   var MERGE_TIMEOUT_MS = 90000;  // merges touch every log tab; give them time
   var RECONNECT_INTERVAL_MS = 20000;    // quiet retry cadence while the Sheet is unreachable
   var BACKGROUND_REFRESH_MS = 3 * 60000; // pick up other phones' check-ins
@@ -716,6 +735,7 @@
     code: null, students: [], times: {}, pending: [],
     online: true, syncing: false, flushing: false, loading: null, lastSync: null, lastError: null,
     failStreak: 0, alertSent: false, reconnectTimer: null, refreshTimer: null, flushTimer: null,
+    lastDetail: "", sheetStreak: 0, sheetSide: false, flushRun: 0, flushRejected: 0, scriptVersion: "", officeEmail: "",
     current: null, prevLastSeen: null, todayExpanded: false, historyExpanded: false,
     rosterFilter: "all", rosterQuery: "", rosterSort: "last", missingExpanded: false,
     navStack: [], screen: "screen-gate", tab: "screen-home", selectedBar: null, mergeRemove: null, mergeKeep: null
@@ -845,7 +865,9 @@
     if(code === "timeout") return "timed out";
     if(code === "bad_response") return "unexpected reply; check the deployment";
     if(code === "busy") return "the Sheet is busy";
-    return "no connection";
+    if(code === "sheet_error") return "the Sheet reported a problem";
+    if(code === "locked") return "too many wrong codes were entered; wait a while";
+    return "no answer";
   }
   function request(body, timeoutMs){
     body = body || {};
@@ -874,12 +896,15 @@
           var code = data && data.error;
           if(code === "bad_code" || code === "locked") return code;
           state.lastError = code || "unknown";
+          state.lastDetail = (data && data.detail) || "";
           return "failed";
         }
         state.students = (data.students || []).map(normalizeStudent).filter(function(s){ return s.id; });
         state.times = (data.times && typeof data.times === "object") ? data.times : {};
+        if(data.scriptVersion) state.scriptVersion = String(data.scriptVersion);
+        if(data.officeEmail) state.officeEmail = String(data.officeEmail);
         state.lastSync = Date.now();
-        state.lastError = null;
+        state.lastError = null; state.lastDetail = "";
         applyPendingLocally();
         if(state.current) state.current = byId(state.current.id) || state.current;
         saveRosterCache();
@@ -887,7 +912,7 @@
         return "ok";
       })
       .catch(function(err){
-        state.lastError = errCode(err);
+        state.lastError = errCode(err); state.lastDetail = "";
         return "failed";
       })
       .then(function(res){
@@ -927,20 +952,33 @@
     if(state.flushing || !state.pending.length || !state.code) return Promise.resolve();
     state.flushing = true;
     setSyncing(true);
-    var ops = state.pending.slice(0, 25);
+    var ops = state.pending.slice(0, FLUSH_BATCH);
     ops.forEach(function(o){ o.inflight = true; });
     var wire = ops.map(function(o){ var c = {}; for(var k in o){ if(k !== "inflight") c[k] = o[k]; } return c; });
-    return request({ action:"batch", ops: wire }, POST_TIMEOUT_MS)
+    // partial:true asks the Sheet to stop at the first change it cannot save and say how far it got,
+    // so trouble on its side never costs a check-in: whatever was not saved stays queued here.
+    return request({ action:"batch", ops: wire, partial: true }, FLUSH_TIMEOUT_MS)
       .then(function(data){
         if(!data || data.ok === false){
           if(data && data.error === "bad_code"){ ops.forEach(function(o){ o.inflight = false; }); lockApp("The access code has changed. Enter the new one to keep going."); return "locked"; }
-          throw new Error((data && data.error) || "failed");
+          var er = new Error((data && data.error) || "failed");
+          er.code = (data && data.error) || "failed"; er.detail = (data && data.detail) || "";
+          throw er;
         }
-        state.pending = state.pending.filter(function(o){ return ops.indexOf(o) === -1; });
+        var results = data.results || [];
+        var done = data.stopped === true ? ops.slice(0, results.length) : ops;   // an older script always handles the whole batch
+        state.pending = state.pending.filter(function(o){ return done.indexOf(o) === -1; });
+        ops.forEach(function(o){ o.inflight = false; });
         savePending();
+        state.flushRun += done.length;
+        var failed = results.filter(function(r){ return r && r.ok === false; });
+        if(failed.length){ state.flushRejected += failed.length; toast(plural(failed.length, "change was", "changes were") + " rejected by the Sheet: " + failed[0].error, "warn", 4000); }
+        if(data.stopped === true){
+          state.lastError = "sheet_error"; state.lastDetail = data.detail || "";
+          onFailure();
+          return "failed";
+        }
         setOnline(true);
-        var failed = (data.results || []).filter(function(r){ return r && r.ok === false; });
-        if(failed.length) toast(plural(failed.length, "change was", "changes were") + " rejected by the Sheet: " + failed[0].error, "warn", 4000);
         return "ok";
       })
       .catch(function(err){
@@ -950,7 +988,7 @@
           setTimeout(flushPending, 6000);
           return "busy";
         }
-        state.lastError = errCode(err);
+        state.lastError = errCode(err); state.lastDetail = (err && err.detail) || "";
         onFailure();
         return "failed";
       })
@@ -958,6 +996,13 @@
         state.flushing = false;
         setSyncing(false);
         if(res === "ok" && state.pending.length) return flushPending();
+        if(res === "ok"){
+          // The queue is empty. Say so after a long backlog, unless a rejection notice is on screen.
+          var rejected = state.flushRejected, sent = state.flushRun;
+          state.flushRejected = 0; state.flushRun = 0;
+          if(rejected) return "rejected";
+          if(sent >= 5) toast("All " + sent + " saved changes are now in the Sheet", null, 3200);
+        }
         return res;
       });
   }
@@ -976,7 +1021,7 @@
     });
   }
   function saveRosterCache(){
-    store.set(KEYS.roster, { students: state.students, times: state.times, day: todayISO(), savedAt: Date.now() });
+    store.set(KEYS.roster, { students: state.students, times: state.times, day: todayISO(), savedAt: Date.now(), officeEmail: state.officeEmail, scriptVersion: state.scriptVersion });
   }
 
   // ---- connection state ---------------------------------------------
@@ -985,7 +1030,7 @@
     var was = state.online;
     state.online = ok;
     if(ok){
-      state.failStreak = 0; state.alertSent = false;
+      state.failStreak = 0; state.alertSent = false; state.sheetStreak = 0; state.sheetSide = false;
       if(state.reconnectTimer){ clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
       if(!was) toast("Back in touch with the Google Sheet");
     }
@@ -996,14 +1041,69 @@
     setOnline(false);
     state.failStreak++;
     scheduleReconnect();
-    if(was){
+    classifyFailure();
+    if(was && state.screen !== "screen-gate"){
       toast((state.pending.length ? "Can't reach the Sheet right now (" + errText(state.lastError) + "). Check-ins are saved on this phone and will send automatically." : "Can't reach the Google Sheet right now (" + errText(state.lastError) + "). Retrying in the background."), "warn", 3600);
     }
     if(state.failStreak >= ALERT_AFTER_FAILURES && !state.alertSent && state.code){
       state.alertSent = true;
       // Best effort: if this phone truly has no internet this can't go through either.
-      request({ action:"reportSyncIssue", page: location.href, when: new Date().toISOString(), detail: state.lastError || "" }, 8000).catch(function(){});
+      request({ action:"reportSyncIssue", page: location.href, when: new Date().toISOString(), detail: (state.lastError || "") + (state.lastDetail ? ": " + state.lastDetail : "") }, 8000).catch(function(){});
     }
+  }
+
+  // ---- whose problem is it? -----------------------------------------
+  // A failed request looks the same whether this phone has no internet or Google is refusing the
+  // web app (for example because the account that runs it was removed). A bare "are you there"
+  // request to the same address tells the two apart: if it gets any answer at all, the internet
+  // is fine and the trouble is on the Sheet's side, which staff cannot fix and the office must hear about.
+  function probeGoogle(){
+    if(navigator.onLine === false) return Promise.resolve(false);
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timer = setTimeout(function(){ if(ctrl) ctrl.abort(); }, PROBE_TIMEOUT_MS);
+    var opts = { mode:"no-cors", cache:"no-store" };
+    if(ctrl) opts.signal = ctrl.signal;
+    return fetch(API_URL + "?action=ping&t=" + Date.now(), opts)
+      .then(function(){ clearTimeout(timer); return true; }, function(){ clearTimeout(timer); return false; });
+  }
+  function classifyFailure(){
+    var code = state.lastError;
+    if(code === "sheet_error" || code === "bad_response"){ noteSheetSide(true); return; }
+    if(code !== "network"){ noteSheetSide(false); return; }   // a timeout could be either side; do not guess
+    probeGoogle().then(noteSheetSide);
+  }
+  function noteSheetSide(yes){
+    if(state.online) return;                     // it recovered while the check was running
+    state.sheetStreak = yes ? state.sheetStreak + 1 : 0;
+    state.sheetSide = state.sheetStreak >= 2;    // twice in a row, so one dropped request never raises the alarm
+    updateSyncPill();
+  }
+  function renderSheetBanner(){
+    var el = $("sheet-banner"); if(!el) return;
+    if(!state.sheetSide || state.online){ el.hidden = true; return; }
+    var n = state.pending.length;
+    $("sheet-banner-text").textContent =
+      "Your internet is fine; the trouble is on the Sheet\u2019s side. Keep checking students in: everything is saved on this phone and will send itself once the Sheet is fixed. Please let the office know.";
+    var said = String(state.lastDetail || "").replace(/[.\s]+$/, "");
+    var detail = (n ? plural(n, "change is", "changes are") + " waiting on this phone." : "") + (said ? (n ? " " : "") + "The Sheet said: \u201C" + said + ".\u201D" : "");
+    $("sheet-banner-detail").textContent = detail;
+    $("sheet-banner-detail").hidden = !detail;
+    var mail = $("sheet-banner-mail");
+    if(state.officeEmail){
+      mail.href = "mailto:" + encodeURIComponent(state.officeEmail).replace(/%40/g, "@") +
+        "?subject=" + encodeURIComponent("Check-in app: the Google Sheet is not answering") +
+        "&body=" + encodeURIComponent(
+          "The check-in page says the Google Sheet is not answering, although this phone\u2019s internet is working.\n\n" +
+          "When: " + new Date().toLocaleString() + "\n" +
+          "Page: " + location.href + "\n" +
+          "Waiting on this phone: " + plural(n, "change", "changes") + "\n" +
+          "Detail: " + (state.lastError || "none") + (state.lastDetail ? " (" + state.lastDetail + ")" : "") + "\n\n" +
+          "To check: in the Sheet, open Extensions > Apps Script and run checkHealth. If the Sheet changed owner, run setup as the new owner, then Deploy > Manage deployments > New version.\n");
+      mail.hidden = false;
+    } else {
+      mail.hidden = true;
+    }
+    el.hidden = false;
   }
   function scheduleReconnect(){
     if(state.reconnectTimer) clearTimeout(state.reconnectTimer);
@@ -1019,10 +1119,11 @@
     var n = state.pending.length;
     pill.classList.remove("is-syncing", "is-offline");
     if(state.syncing){ pill.classList.add("is-syncing"); label.textContent = n ? "Sending " + n + "…" : "Syncing…"; }
-    else if(!state.online){ pill.classList.add("is-offline"); label.textContent = n ? n + " waiting" : "Offline"; }
+    else if(!state.online){ pill.classList.add("is-offline"); label.textContent = state.sheetSide ? "Sheet problem" : (n ? n + " waiting" : "Offline"); }
     else { label.textContent = n ? n + " waiting" : "Synced"; }
     var ms = $("menu-sync-sub"); if(ms) ms.textContent = n ? plural(n, "change", "changes") + " saved on this phone" : "Nothing waiting";
     var mr = $("menu-refresh-sub"); if(mr) mr.textContent = state.lastSync ? "Last synced " + new Date(state.lastSync).toLocaleTimeString(undefined, {hour:"numeric", minute:"2-digit"}) : "Not synced yet";
+    renderSheetBanner();
   }
 
   // =====================================================================
@@ -1178,14 +1279,31 @@
           toast("Can't reach the Google Sheet right now. Using the roster saved on this phone; check-ins will send when it reconnects.", "warn", 4200);
         } else {
           state.code = null;
-          gateMsg("Couldn't reach the Google Sheet to check the code (" + errText(state.lastError) + "). Try again in a moment.", "error");
+          gateUnreachable("Couldn't reach the Google Sheet to check the code");
         }
       }
     });
   });
+  // Shown when the roster cannot be loaded and nothing is saved on this phone to fall back on.
+  function gateUnreachable(prefix){
+    var code = state.lastError, detail = state.lastDetail;
+    gateMsg(prefix + " (" + errText(code) + "). Try again in a moment.", "error");
+    function sheetSide(){
+      if(state.code || state.screen !== "screen-gate") return;   // they have already tried again
+      gateMsg("The Google Sheet isn\u2019t answering, although this phone\u2019s internet is working. The trouble is on the Sheet\u2019s side" + (detail ? " (" + detail + ")" : "") + ", so please let the office know.", "error");
+    }
+    function phoneSide(){
+      if(state.code || state.screen !== "screen-gate") return;
+      gateMsg("This phone can\u2019t reach the internet right now. Check the Wi-Fi or mobile data, then try again.", "error");
+    }
+    if(code === "sheet_error" || code === "bad_response") sheetSide();
+    else if(code === "network") probeGoogle().then(function(yes){ if(yes) sheetSide(); else phoneSide(); });
+  }
   function restoreCache(cached){
     state.students = (cached.students || []).map(normalizeStudent);
     state.times = (cached.day === todayISO() && cached.times) ? cached.times : {};
+    if(cached.officeEmail) state.officeEmail = String(cached.officeEmail);
+    if(cached.scriptVersion) state.scriptVersion = String(cached.scriptVersion);
     applyPendingLocally();
   }
   function boot(){
@@ -1206,7 +1324,7 @@
         if(res === "ok") enterApp();
         else if(res === "bad_code") lockApp("The access code has changed. Enter the new one to continue.");
         else if(res === "locked") lockApp("Too many wrong codes were entered recently. Wait a little while and try again.");
-        else { state.code = null; gateMsg("Couldn't reach the Google Sheet (" + errText(state.lastError) + "). Try again in a moment.", "error"); }
+        else { state.code = null; gateUnreachable("Couldn't reach the Google Sheet"); }
       });
       return;
     }
@@ -1756,6 +1874,7 @@
     setSyncing(true);
     function reset(){ btn.disabled = false; btn.textContent = "Merge into " + fullName(keep); $("merge-cancel").disabled = false; }
     request({ action:"mergeStudents", keepId: keep.id, removeId: remove.id }, MERGE_TIMEOUT_MS).then(function(data){
+      if(data && data.error === "sheet_error"){ var er = new Error("sheet_error"); er.code = "sheet_error"; throw er; }   // may have stopped part-way: go and look
       setSyncing(false);
       if(!data || data.ok === false){
         reset();
@@ -1767,7 +1886,7 @@
     }).catch(function(err){
       // No answer in time. The Sheet may well have finished anyway, so ask it rather than guess.
       var code = errCode(err), why = errText(code);
-      toast("The Sheet " + (code === "timeout" ? "is taking a while" : "didn\u2019t answer (" + why + ")") + ". Checking whether the merge went through\u2026", "warn", 4000);
+      toast("The Sheet " + (code === "timeout" ? "is taking a while" : code === "sheet_error" ? "reported a problem part-way" : code === "network" ? "didn\u2019t answer" : "didn\u2019t answer (" + why + ")") + ". Checking whether the merge went through\u2026", "warn", 4000);
       setTimeout(function(){
         loadRoster().then(function(res){
           setSyncing(false);
@@ -1968,13 +2087,14 @@
   // =====================================================================
   //  MENU, SYNC PILL, TOAST, BACKGROUND REFRESH
   // =====================================================================
-  function openMenu(){ updateSyncPill(); $("menu-foot").textContent = "Englewood Check-In v" + APP_VERSION + " · " + state.students.length + " students on the roster"; $("menu-backdrop").hidden = false; }
+  function openMenu(){ updateSyncPill(); $("menu-foot").textContent = "Englewood Check-In v" + APP_VERSION + (state.scriptVersion ? " · Sheet script v" + state.scriptVersion : "") + " · " + state.students.length + " students on the roster"; $("menu-backdrop").hidden = false; }
   function closeMenu(){ $("menu-backdrop").hidden = true; }
   $("menu-btn").addEventListener("click", openMenu);
   $("menu-backdrop").addEventListener("click", function(e){ if(e.target === this) closeMenu(); });
   $("menu-refresh").addEventListener("click", function(){ closeMenu(); toast("Refreshing from the Google Sheet…"); loadRoster().then(function(r){ if(r === "ok") toast("Roster is up to date"); }); });
   $("menu-sync").addEventListener("click", function(){ closeMenu(); if(!state.pending.length){ toast("Nothing is waiting to send"); return; } flushPending().then(function(r){ if(r === "ok") toast("All changes are in the Sheet"); }); });
   $("menu-lock").addEventListener("click", function(){ closeMenu(); lockApp("Locked. Enter the access code to open the roster."); });
+  $("sheet-banner-retry").addEventListener("click", function(){ toast("Trying again now\u2026"); (state.pending.length ? flushPending() : loadRoster()); });
   $("sync-pill").addEventListener("click", function(){
     if(state.syncing){ toast("Talking to the Google Sheet…"); return; }
     if(!state.online){ toast("Trying again now…"); (state.pending.length ? flushPending() : loadRoster()); return; }
